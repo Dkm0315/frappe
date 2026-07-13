@@ -827,9 +827,9 @@ class SQLiteSearch(ABC):
 						filter_conditions.append(f"{field} = ?")
 						filter_params.append(values[0])
 					else:
-						placeholders = ",".join(["?" for _ in values])
-						filter_conditions.append(f"{field} IN ({placeholders})")
-						filter_params.extend(values)
+						# SQLite counts bound variables across the entire statement; bind each list once.
+						filter_conditions.append(f"{field} IN (SELECT value FROM json_each(?))")
+						filter_params.append(frappe.as_json(values, indent=None, separators=(",", ":")))
 				else:
 					filter_conditions.append(f"{field} = ?")
 					filter_params.append(values)
