@@ -213,17 +213,29 @@ class TestSQLiteSearchAPI(IntegrationTestCase):
 		self.search.build_index()
 
 		# Test basic filtering by doctype
-		results = self.search.search("", filters={"doctype": "Note"})
+		results = self.search.search("Python", filters={"doctype": "Note"})
+		self.assertTrue(results["results"])
 		for result in results["results"]:
 			self.assertEqual(result["doctype"], "Note")
 
 		# Test filtering with list values
-		results = self.search.search("", filters={"doctype": ["Note", "ToDo"]})
+		results = self.search.search("Python", filters={"doctype": ["Note", "ToDo"]})
+		self.assertTrue(results["results"])
 		for result in results["results"]:
 			self.assertIn(result["doctype"], ["Note", "ToDo"])
 
+		# A one-item list keeps the same equality semantics as a scalar filter.
+		single_item_results = self.search.search("Python", filters={"doctype": ["Note"]})
+		self.assertEqual(
+			{result["name"] for result in single_item_results["results"]},
+			{
+				result["name"]
+				for result in self.search.search("Python", filters={"doctype": "Note"})["results"]
+			},
+		)
+
 		# Test empty filter list (should return no results)
-		results = self.search.search("", filters={"doctype": []})
+		results = self.search.search("Python", filters={"doctype": []})
 		self.assertEqual(len(results["results"]), 0)
 
 		# Test permission filtering by switching users
@@ -252,6 +264,59 @@ class TestSQLiteSearchAPI(IntegrationTestCase):
 
 		finally:
 			frappe.set_user(original_user)
+
+	def test_search_with_permission_filter_over_sqlite_variable_limit(self):
+		self.search.build_index()
+		target = self.test_notes[0]
+		excluded_match = self.test_notes[3]
+		allowed_names = [
+			target.name,
+			"value') OR 1=1 --",
+			"日本語-value",
+			*(f"missing-note-{index}" for index in range(40)),
+		]
+
+		get_connection = self.search._get_connection
+
+		def get_limited_connection(_search, read_only=False):
+			connection = get_connection(read_only)
+			connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+			return connection
+
+		def get_search_filters(_search):
+			return {"name": allowed_names}
+
+		with (
+			patch.object(TestSQLiteSearch, "_get_connection", get_limited_connection),
+			patch.object(TestSQLiteSearch, "get_search_filters", get_search_filters),
+		):
+			results = self.search.search("Python")
+			title_results = self.search.search("Python", title_only=True)
+
+		result_names = {result["name"] for result in results["results"]}
+		self.assertEqual(result_names, {target.name})
+		self.assertNotIn(excluded_match.name, result_names)
+		self.assertEqual({result["name"] for result in title_results["results"]}, {target.name})
+
+	def test_search_with_multiple_filter_lists_over_combined_variable_limit(self):
+		self.search.build_index()
+		target = self.test_notes[0]
+		name_filter = [target.name, *(f"missing-note-{index}" for index in range(17))]
+		doctype_filter = ["Note", *(f"Missing DocType {index}" for index in range(17))]
+		get_connection = self.search._get_connection
+
+		def get_limited_connection(_search, read_only=False):
+			connection = get_connection(read_only)
+			connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+			return connection
+
+		with patch.object(TestSQLiteSearch, "_get_connection", get_limited_connection):
+			results = self.search.search(
+				"Python",
+				filters={"name": name_filter, "doctype": doctype_filter},
+			)
+
+		self.assertEqual({result["name"] for result in results["results"]}, {target.name})
 
 	def test_advanced_scoring_and_ranking(self):
 		"""Test scoring pipeline, ranking, and result ordering."""
