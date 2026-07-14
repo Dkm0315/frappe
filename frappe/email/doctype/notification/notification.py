@@ -606,6 +606,7 @@ def get_context(context):
 
 	def get_list_of_recipients(self, doc, context):
 		recipients = []
+		user_recipients = []
 		cc = []
 		bcc = []
 		for recipient in self.recipients:
@@ -618,15 +619,21 @@ def get_context(context):
 				)
 				if child_field:
 					for d in doc.get(child_field):
-						email_id = d.get(data_field)
-						if validate_email_address(email_id):
-							recipients.append(email_id)
+						if _is_user_receiver_field(d, data_field):
+							user_recipients.append(d.get(data_field))
+						else:
+							email_id = d.get(data_field)
+							if validate_email_address(email_id):
+								recipients.append(email_id)
 				# field from current doc
 				else:
-					email_ids_value = doc.get(data_field)
-					if validate_email_address(email_ids_value):
-						email_ids = email_ids_value.replace(",", "\n")
-						recipients = recipients + email_ids.split("\n")
+					if _is_user_receiver_field(doc, data_field):
+						user_recipients.append(doc.get(data_field))
+					else:
+						email_ids_value = doc.get(data_field)
+						if validate_email_address(email_ids_value):
+							email_ids = email_ids_value.replace(",", "\n")
+							recipients = recipients + email_ids.split("\n")
 
 			cc.extend(get_emails_from_template(recipient.cc, context))
 			bcc.extend(get_emails_from_template(recipient.bcc, context))
@@ -640,6 +647,8 @@ def get_context(context):
 
 		if self.send_to_all_assignees:
 			recipients = recipients + get_assignees(doc)
+
+		recipients.extend(_get_user_email_addresses(user_recipients))
 
 		return list(set(recipients)), list(set(cc)), list(set(bcc))
 
@@ -893,6 +902,43 @@ def get_assignees(doc):
 	)
 
 	return [d.allocated_to for d in assignees]
+
+
+def _is_user_receiver_field(doc: Document, field: str) -> bool:
+	if field == "owner":
+		return True
+
+	docfield = doc.meta.get_field(field)
+	return bool(docfield and docfield.fieldtype == "Link" and docfield.options == "User")
+
+
+def _get_user_email_addresses(user_names: list[str | None]) -> list[str]:
+	# Guest is a shared anonymous principal. Resolving it would make document details available
+	# through a common account and turn its placeholder address into an outbound recipient.
+	user_names = list(dict.fromkeys(user for user in user_names if user and user != "Guest"))
+	email_addresses = []
+	unresolved_user_names = []
+	for user_name in user_names:
+		if validate_email_address(user_name):
+			email_addresses.append(user_name)
+		else:
+			unresolved_user_names.append(user_name)
+	if not unresolved_user_names:
+		return email_addresses
+
+	users = frappe.get_all(
+		"User",
+		filters={"name": ("in", unresolved_user_names)},
+		fields=["name", "email"],
+	)
+	email_by_user = {user.name: user.email for user in users}
+
+	email_addresses.extend(
+		email_by_user[user_name]
+		for user_name in unresolved_user_names
+		if validate_email_address(email_by_user.get(user_name))
+	)
+	return email_addresses
 
 
 def get_emails_from_template(template, context):

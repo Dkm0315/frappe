@@ -490,6 +490,139 @@ class TestNotification(IntegrationTestCase):
 		self.assertTrue("test2@example.com" in recipients)
 		self.assertTrue("test1@example.com" in recipients)
 
+	def test_notification_resolves_user_document_fields_to_email(self):
+		administrator_email = frappe.db.get_value("User", "Administrator", "email")
+		cases = (
+			("owner", "Administrator", [administrator_email], 1),
+			("allocated_to", "Administrator", [administrator_email], 1),
+			("allocated_to", "test@example.com", ["test@example.com"], 0),
+			("owner", "orphan@example.com", ["orphan@example.com"], 0),
+			("allocated_to", "Guest", [], 0),
+			("allocated_to", "_Missing Notification User", [], 1),
+		)
+		frappe.db.get_table_columns("User")
+
+		for receiver_field, user, expected_recipients, query_count in cases:
+			with self.subTest(receiver_field=receiver_field, user=user):
+				todo = frappe.new_doc("ToDo")
+				todo.set(receiver_field, user)
+				notification = frappe.get_doc(
+					{
+						"doctype": "Notification",
+						"document_type": "ToDo",
+						"recipients": [
+							{"receiver_by_document_field": receiver_field},
+						],
+					}
+				)
+
+				with self.assertQueryCount(query_count):
+					recipients, cc, bcc = notification.get_list_of_recipients(todo, {})
+
+				self.assertEqual(recipients, expected_recipients)
+				self.assertFalse(cc)
+				self.assertFalse(bcc)
+
+	def test_notification_resolves_user_field_from_child_table(self):
+		administrator_email = frappe.db.get_value("User", "Administrator", "email")
+		note = frappe.new_doc("Note")
+		note.append("seen_by", {"user": "Administrator"})
+		note.append("seen_by", {"user": "test@example.com"})
+		note.append("seen_by", {"user": "_Missing Notification User"})
+		notification = frappe.get_doc(
+			{
+				"doctype": "Notification",
+				"document_type": "Note",
+				"recipients": [
+					{"receiver_by_document_field": "user,seen_by"},
+				],
+			}
+		)
+
+		# Exclude the one-time table-column introspection from recipient query accounting.
+		frappe.db.get_table_columns("User")
+		with self.assertQueryCount(1):
+			recipients, cc, bcc = notification.get_list_of_recipients(note, {})
+
+		self.assertCountEqual(recipients, [administrator_email, "test@example.com"])
+		self.assertFalse(cc)
+		self.assertFalse(bcc)
+
+	def test_notification_preserves_literal_email_fields(self):
+		communication = frappe.new_doc("Communication")
+		communication.recipients = "one@example.com,two@example.com"
+		notification = frappe.get_doc(
+			{
+				"doctype": "Notification",
+				"document_type": "Communication",
+				"recipients": [
+					{"receiver_by_document_field": "recipients"},
+				],
+			}
+		)
+
+		recipients, cc, bcc = notification.get_list_of_recipients(communication, {})
+
+		self.assertCountEqual(
+			recipients,
+			[
+				"one@example.com",
+				"two@example.com",
+			],
+		)
+		self.assertFalse(cc)
+		self.assertFalse(bcc)
+
+	def test_system_notification_resolves_user_document_field(self):
+		subject = "_Test Notification for Administrator Owner"
+		frappe.db.delete("Notification Log", {"subject": subject})
+		notification = {
+			"subject": subject,
+			"document_type": "ToDo",
+			"event": "New",
+			"channel": "System Notification",
+			"notification_message": "Administrator recipient resolution",
+			"recipients": [{"receiver_by_document_field": "owner"}],
+		}
+
+		with get_test_notification(notification):
+			todo = None
+			try:
+				original_user = frappe.session.user
+				try:
+					frappe.set_user("Administrator")
+					todo = frappe.get_doc(
+						{
+							"doctype": "ToDo",
+							"description": "Test non-email owner notification",
+						}
+					).insert()
+				finally:
+					frappe.set_user(original_user)
+
+				notification_log = frappe.get_doc(
+					"Notification Log",
+					{
+						"subject": subject,
+						"for_user": "Administrator",
+						"document_type": "ToDo",
+						"document_name": todo.name,
+					},
+				)
+
+				self.assertEqual(notification_log.for_user, "Administrator")
+			finally:
+				if todo:
+					frappe.db.delete(
+						"Notification Log",
+						{"document_type": "ToDo", "document_name": todo.name},
+					)
+					frappe.db.delete(
+						"Email Queue",
+						{"reference_doctype": "ToDo", "reference_name": todo.name},
+					)
+					todo.delete(ignore_permissions=True)
+
 	def test_notification_by_child_table_field(self):
 		contact = frappe.new_doc("Contact")
 		contact.first_name = "John Doe"
